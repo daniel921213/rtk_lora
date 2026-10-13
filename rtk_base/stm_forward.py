@@ -5,6 +5,7 @@ import argparse
 import os
 import sys
 import socket
+import time
 from contextlib import ExitStack
 
 import serial
@@ -59,20 +60,41 @@ class TCPBroadcast:
         self.listener.close()
 
 
-def forward(source, destination, tcp=None):
+def forward(source, destination, tcp=None, diagnose=False):
     """Preserve all bytes, including binary data and whitespace."""
+    input_bytes = output_bytes = total_input = total_output = 0
+    sample = bytearray()
+    last_report = time.monotonic()
     while True:
         if tcp is not None:
             tcp.pump()
         data = source.read(min(source.in_waiting or 1, 4096))
+        if diagnose:
+            input_bytes += len(data)
+            total_input += len(data)
+            sample.extend(data[:max(0, 32 - len(sample))])
         pending = memoryview(data)
         while pending:
             written = destination.write(pending)
             if not written:
                 raise serial.SerialTimeoutException("Output made no progress")
+            if diagnose:
+                output_bytes += written
+                total_output += written
             pending = pending[written:]
         if tcp is not None:
             tcp.pump(data)
+        if diagnose:
+            now = time.monotonic()
+            if now - last_report >= 1.0:
+                preview = sample.hex(' ') if sample else '-'
+                print(f'[stm-forward] interval={now - last_report:.2f}s '
+                      f'inB={input_bytes} outB={output_bytes} '
+                      f'totalIn={total_input} totalOut={total_output} raw={preview}',
+                      file=sys.stderr, flush=True)
+                input_bytes = output_bytes = 0
+                sample.clear()
+                last_report = now
 
 
 def main():
@@ -83,6 +105,8 @@ def main():
                         help='USART3 serial port (default: /dev/ttySTM1)')
     parser.add_argument('--input-baud', type=int, default=115200)
     parser.add_argument('--output-baud', type=int, default=115200)
+    parser.add_argument('--diagnose', action='store_true',
+                        help='Report input bytes, UART-written bytes and input hex each second on stderr')
     parser.add_argument('--tcp-host', default='0.0.0.0')
     parser.add_argument('--tcp-port', type=int, default=0,
                         help='TCP broadcast port; 0 disables TCP (default)')
@@ -111,7 +135,7 @@ def main():
                 stack.callback(tcp.close)
                 print(f'TCP broadcast: {args.tcp_host}:{args.tcp_port}',
                       file=sys.stderr, flush=True)
-            forward(source, destination, tcp)
+            forward(source, destination, tcp, diagnose=args.diagnose)
     except KeyboardInterrupt:
         print('Stopped', file=sys.stderr)
         return 0

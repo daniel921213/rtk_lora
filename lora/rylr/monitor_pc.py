@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Display binary RYLR packets and CRC-valid RTCM3 frames on Windows or Linux."""
+"""Monitor RYLR AT packets or transparent RTCM3 streams on Windows or Linux."""
 
 import argparse
 import sys
@@ -100,20 +100,71 @@ def run(port, baud, source, hex_bytes, diagnose=False):
                 last_diagnostic = time.monotonic()
 
 
+def run_transparent(port, baud, hex_bytes, diagnose=False):
+    """Read raw RTCM bytes; UART read boundaries need not match frame boundaries."""
+    rtcm = RTCMParser()
+    frames = empty_msm = nonempty_msm = total_bytes = raw_bytes = 0
+    raw_sample = bytearray()
+    last_diagnostic = time.monotonic()
+    last_summary = last_diagnostic
+    print(f"Listening on {port} at {baud} baud; mode=transparent RTCM3", flush=True)
+    with serial.Serial(port, baud, timeout=0.1) as radio:
+        while True:
+            data = radio.read(min(radio.in_waiting or 1, 4096))
+            total_bytes += len(data)
+            if diagnose and data:
+                raw_bytes += len(data)
+                raw_sample.extend(data[:max(0, 32 - len(raw_sample))])
+            for frame in rtcm.feed(data):
+                frames += 1
+                counts = msm_observations(frame)
+                details = ''
+                if counts is not None:
+                    satellites, signals, observations = counts
+                    if observations:
+                        nonempty_msm += 1
+                    else:
+                        empty_msm += 1
+                    details = (f' sats={satellites} sigs={signals} '
+                               f'obs={observations}' +
+                               (' EMPTY' if observations == 0 else ''))
+                print(f"[RTCM {frames}] type={rtcm_type(frame)} "
+                      f"bytes={len(frame)} CRC=OK{details} "
+                      f"hex={frame[:hex_bytes].hex(' ')}", flush=True)
+            now = time.monotonic()
+            if now - last_summary >= 5.0:
+                print(f"[summary] uart_bytes={total_bytes} CRC_OK={frames} "
+                      f"CRC_BAD={rtcm.crc_errors} discarded_bytes={rtcm.discarded_bytes} "
+                      f"MSM_with_obs={nonempty_msm} MSM_empty={empty_msm}", flush=True)
+                last_summary = now
+            if diagnose and now - last_diagnostic >= 1.0:
+                sample = raw_sample.hex(' ') if raw_sample else '-'
+                print(f"[serial] bytes/s={raw_bytes} first={sample}", flush=True)
+                raw_bytes = 0
+                raw_sample.clear()
+                last_diagnostic = now
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", required=True, help="Windows COM port, e.g. COM5, or Linux /dev/ttyUSB0")
     parser.add_argument("--baud", type=int, default=115200)
-    parser.add_argument("--source", type=int, default=69)
+    parser.add_argument("--source", type=int, default=69,
+                        help="Expected sender address in AT mode (unused in transparent mode)")
+    parser.add_argument("--transparent", action="store_true",
+                        help="Parse raw RTCM3 from a radio configured for transparent operation")
     parser.add_argument("--hex-bytes", type=int, default=32,
-                        help="How many bytes of each radio packet to print as hex")
+                        help="How many bytes of each radio packet or transparent RTCM frame to print")
     parser.add_argument("--diagnose", action="store_true",
                         help="Show raw UART byte count and first 32 bytes each second")
     args = parser.parse_args()
     if args.baud <= 0 or not 0 <= args.source <= 65535 or args.hex_bytes < 0:
         parser.error("baud must be positive, source 0..65535, hex-bytes nonnegative")
     try:
-        run(args.port, args.baud, args.source, args.hex_bytes, args.diagnose)
+        if args.transparent:
+            run_transparent(args.port, args.baud, args.hex_bytes, args.diagnose)
+        else:
+            run(args.port, args.baud, args.source, args.hex_bytes, args.diagnose)
     except KeyboardInterrupt:
         print("\nStopped", flush=True)
         return 0

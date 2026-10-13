@@ -141,6 +141,65 @@ python3 stm_forward.py --input-port /dev/ttyUSB1 --input-baud 115200
 輸入持續速率需小於等於輸出可承受速率，以免串口緩衝區溢位。
 串口錯誤或寫入逾時會停止並回傳非零退出碼，不自動重送，避免重複資料。
 
+要檢查 GNSS 是否持續送資料、Linux 是否寫入 UART，使用更新版腳本的 `--diagnose`。
+先確認現有程序：
+
+```bash
+systemctl status stm-forward.service --no-pager
+pgrep -af stm_forward.py
+```
+
+若由服務執行，先 `systemctl stop stm-forward.service`；若是手動執行，先在原視窗
+按 Ctrl+C。確認原程序已停止後，從包含 `rtk_base` 的上層目錄啟動：
+
+```bash
+python3 rtk_base/stm_forward.py \
+  --input-port /dev/rtk_gps --input-baud 115200 \
+  --output-port /dev/ttySTM1 --output-baud 115200 --diagnose
+```
+
+終端機每約一秒印出一行，例如：
+
+```text
+[stm-forward] interval=1.00s inB=165 outB=165 totalIn=1650 totalOut=1650 raw=d3 00 13 ...
+```
+
+`inB` 是本次報告間隔從 GNSS 讀到的 bytes，`outB` 是寫入 UART 的 bytes；
+`totalIn`／`totalOut` 是累計值。`raw` 是本間隔前 32 個輸入 bytes 的十六進位取樣。
+這些診斷只輸出到 stderr，不加入 UART 或 TCP 的資料。`inB=0 outB=0` 表示這段時間
+沒有讀到 GNSS 資料；兩者都增加代表轉送程式有收到並寫入資料。
+寫入 UART 並不證明 RP2040 已收到，需配合 RP2040 的 `rxB` 判斷；資料是否為完整有效
+RTCM 則看 RP2040 的 `ok`／`CRC=OK`。本診斷不解析或篩選輸入。
+
+需要先把更新的 `stm_forward.py` 同步到 STM32 Linux，`--diagnose` 才會生效。
+你目前板子的腳本位置為 `/home/root/rtk_base/stm_forward.py`。若已在
+`~/rtk_base`，執行時使用 `python3 stm_forward.py ...`，不要重複加入 `rtk_base/`。
+若出現 `unrecognized arguments: --diagnose`，代表執行到的腳本還是舊版。
+
+在 Linux 先備份：
+
+```bash
+cp /home/root/rtk_base/stm_forward.py /home/root/rtk_base/stm_forward.py.before-diagnose
+```
+
+在新的 **Windows PowerShell**（不是 `root@...` 的 SSH 視窗）上傳新版：
+
+```powershell
+scp "C:\Users\user\rtk_dual_link_toolkit\rtk_base\stm_forward.py" root@192.168.10.11:/home/root/rtk_base/stm_forward.py
+```
+
+回到 Linux 的 SSH 視窗，用完整路徑執行：
+
+```bash
+python3 /home/root/rtk_base/stm_forward.py \
+  --input-port /dev/rtk_gps --input-baud 115200 \
+  --output-port /dev/ttySTM1 --output-baud 115200 --diagnose
+```
+
+同一個 GNSS 串口只能由這一份轉送程式讀取，避免另開 `cat` 或串口監控器搶讀。
+檢查完以 Ctrl+C 停止手動程序；若原本由服務管理，再執行
+`systemctl start stm-forward.service` 恢復服務。
+
 同時保留 TCP 與 USART3 輸出（同一個程式讀取 RTK 串口）：
 
 ```bash
