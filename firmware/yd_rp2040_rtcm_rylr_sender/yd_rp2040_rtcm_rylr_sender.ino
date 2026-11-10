@@ -1,8 +1,8 @@
 // YD-RP2040: CRC-valid RTCM3 -> preconfigured transparent LoRa UART.
 // LoRa UART carries only original RTCM bytes: no command or extra framing.
 // Exceptions: a line typed on USB Serial is written to LoRa between frames (test),
-// and RTCM is held for LORA_BOOT_HOLD_MS after boot (LoRa AT window).
-// UART0 GP17/GP16 connects to Linux; UART1 GP5/GP4 connects to LoRa.
+// and after a power-on RTCM is held for LORA_BOOT_HOLD_MS (LoRa AT window).
+// UART0 GP17 receives the RTK; UART1 GP5/GP4 connects to LoRa.
 // USB Serial is the separate diagnostic output. No USB host is required to run.
 
 #include <Arduino.h>
@@ -10,16 +10,16 @@
 #include <string.h>
 
 // Arduino-Pico core; board: VCC-GND YD RP2040.
-// Linux TX -> GP17 (UART0 RX); GP16 (UART0 TX) -> Linux RX.
+// RTK TX -> GP17 (UART0 RX). GP16 (UART0 TX) is configured but left unwired.
 // LoRa TXD -> GP5 (UART1 RX); GP4 (UART1 TX) -> LoRa RXD.
 // PC debug logs use the board's USB port (CDC), not a GPIO or USB-TTL adapter.
 // Common GND is required. All GPIO signals and the RYLR998 supply are 3.3 V.
 //
-// 接線說明：
-//   Linux TX -> GP17；GP16 -> Linux RX；Linux GND -> YD-RP2040 GND。
-//   LoRa TXD -> GP5；GP4 -> LoRa RXD；LoRa GND -> YD-RP2040 GND。
-//   GP16 已配置為 UART TX，目前程式沒有對 Linux 回傳資料。
-//   USB 線接電腦即可查看除錯訊息，不占用 Linux 的 UART。
+// 接線說明（圖中排針位置）：
+//   RTK TX -> GP17（右 22）；RTK GND -> GND（右 23）。RTK 的 RX、VCC 不接。
+//   RTK 用自己的 micro-USB 供電；換地點時筆電接 micro-USB 設定 RTK。
+//   LoRa TXD -> GP5（左 7）；GP4（左 6）-> LoRa RXD；LoRa GND -> GND（左 8）。
+//   USB 線接電腦即可查看除錯訊息，不占用 RTK 的 UART。
 
 // 編譯期檢查：防止誤用 STM32 的板型與腳位。
 #if !defined(ARDUINO_ARCH_RP2040) || !defined(ARDUINO_YD_RP2040)
@@ -27,18 +27,19 @@
 #endif
 
 // RP2040 的兩組硬體 UART；Serial 是獨立的 USB CDC 日誌埠。
-auto &LinuxPort = Serial1; // UART0: GP17 RX / GP16 TX
+auto &RtkPort = Serial1;   // UART0: GP17 RX / GP16 TX
 auto &LoraPort = Serial2;  // UART1: GP5 RX / GP4 TX
 
 // ----------------------------- 參數設定 -------------------------------------
-static constexpr uint32_t UART_BAUD = 115200;        // 兩個 UART 共用的鮑率
-static constexpr pin_size_t LINUX_RX_PIN = 17;
-static constexpr pin_size_t LINUX_TX_PIN = 16;
+static constexpr uint32_t RTK_BAUD = 115200;         // RTK 輸出 RTCM 的鮑率
+static constexpr uint32_t LORA_BAUD = 115200;        // LoRa 透傳 UART 的鮑率
+static constexpr pin_size_t RTK_RX_PIN = 17;
+static constexpr pin_size_t RTK_TX_PIN = 16;         // 未接線；UART0 仍需指定 TX 腳
 static constexpr pin_size_t LORA_RX_PIN = 5;
 static constexpr pin_size_t LORA_TX_PIN = 4;
 static constexpr uint16_t MAX_RTCM_FRAME = 1029; // 3 header + 1023 data + 3 CRC
 static constexpr uint8_t TX_BYTES_PER_LOOP = 32; // Scheduling limit, not an RF packet size.
-static constexpr uint8_t FRAME_QUEUE_CAPACITY = 8;   // RTCM 訊框佇列容量
+static constexpr uint8_t FRAME_QUEUE_CAPACITY = 32;  // RTCM 訊框佇列容量（戶外一秒可能超過 8 個訊息）
 static constexpr uint32_t RTCM_PARTIAL_TIMEOUT_MS = 3000; // 半包資料多久沒更新就丟棄
 static constexpr uint32_t LORA_BOOT_HOLD_MS = 12000; // 開機後暫不送 RTCM，避開 LoRa 的 AT 視窗
 static constexpr uint32_t LORA_PROBE_UNTIL_MS = 9000; // 開機檢查：此時間內持續對 LoRa 送 AT
@@ -49,6 +50,10 @@ static constexpr uint8_t DEBUG_FRAME_LINES_PER_REPORT = 4; // 每週期最多印
 static constexpr uint8_t DEBUG_QUEUE_CAPACITY = 8;   // 除錯訊息佇列行數
 static constexpr uint8_t RADIO_SAMPLE_BYTES = 48;    // LoRa 回傳資料以文字顯示的長度
 static constexpr uint8_t CONSOLE_LINE_BYTES = 120;   // USB 測試輸入一行的最大長度
+static constexpr uint32_t RTK_SILENCE_MS = 3000;     // 超過這麼久沒有 CRC 正確的訊框，LED 慢閃
+static constexpr uint32_t LED_SLOW_BLINK_MS = 500;   // 慢閃半週期：沒收到 RTK 的 RTCM
+static constexpr uint32_t LED_FAST_BLINK_MS = 100;   // 快閃半週期：開機檢查 LoRa 沒回應
+static constexpr uint32_t WATCHDOG_MS = 2000;        // 主迴圈卡住超過這麼久就自動重開
 // Arduino-Pico 的 YD-RP2040 variant 將普通板載 LED 定義在 GP25。
 static constexpr pin_size_t LED_PIN = 25;
 
@@ -75,11 +80,20 @@ static char consoleLine[CONSOLE_LINE_BYTES];
 static uint8_t consoleLength = 0;
 static bool consoleReady = false;
 
+// ----------------------------- 分批發送 -------------------------------------
+// 透傳 LoRa 的緩衝有限：1225 bytes 一次寫入只剩約 137 bytes 送出。實測每 100 bytes 停 30 ms，
+// 每秒 2000 與 2500 bytes 都完整收到；上限約 100 / (8.7 + 30) ms ≈ 2580 bytes/s。
+static constexpr uint16_t PACE_CHUNK_BYTES = 100; // 每批連續寫入的 bytes
+static constexpr uint32_t PACE_GAP_MS = 30;       // 每批之間的停頓，讓 LoRa 發射
+static uint16_t paceWrittenInChunk = 0;
+static uint32_t lastLoraTxMs = 0;
+
 // ----------------------------- RTCM 解析 ------------------------------------
-// 從 Linux 收到但尚未組成完整訊框的資料。
+// 從 RTK 收到但尚未組成完整訊框的資料。
 static uint8_t parseBuffer[MAX_RTCM_FRAME];
 static uint16_t parseLength = 0;
-static uint32_t lastRtcmByteMs = 0;   // 最後一次收到 Linux 位元組的時間
+static uint32_t lastRtcmByteMs = 0;   // 最後一次收到 RTK 位元組的時間
+static uint32_t lastValidFrameMs = 0; // 最後一個 CRC 正確訊框的時間（LED 判斷用）
 
 // ----------------------------- 統計計數器 -----------------------------------
 static uint32_t validFrames = 0;          // CRC 正確的訊框數
@@ -91,7 +105,7 @@ static uint32_t radioRxBytes = 0;
 static uint32_t lastReportedRadioBytes = 0;
 static uint8_t radioSample[RADIO_SAMPLE_BYTES];
 static uint8_t radioSampleLength = 0;
-static uint32_t linuxBytes = 0;           // 從 Linux 收到的總位元組數
+static uint32_t rtkBytes = 0;             // 從 RTK 收到的總位元組數
 static uint32_t discardedInputBytes = 0;  // 不屬於任何訊框而被丟掉的位元組（雜訊）
 static uint32_t partialResets = 0;        // 半包逾時被清除的次數
 static uint32_t parseOverflows = 0;       // 解析緩衝區溢位次數
@@ -109,13 +123,13 @@ static uint8_t debugHead = 0;
 static uint8_t debugCount = 0;
 static uint16_t debugOffset = 0;
 static bool debugUsbConnected = false;
-// 每個報告週期內收到的前幾個原始位元組，用來檢查 Linux 端送來的是否為 RTCM。
+// 每個報告週期內收到的前幾個原始位元組，用來檢查 RTK 送來的是否為 RTCM。
 static uint8_t inputSample[DEBUG_SAMPLE_BYTES];
 static uint8_t inputSampleLength = 0;
 static uint8_t frameLinesThisReport = 0;
 // 上次報告時的計數值，用來計算「本週期」的增量。
 static uint32_t lastDebugReportMs = 0;
-static uint32_t lastReportedLinuxBytes = 0;
+static uint32_t lastReportedRtkBytes = 0;
 static uint32_t lastReportedValidFrames = 0;
 static uint32_t lastReportedBadCrcFrames = 0;
 static uint32_t lastReportedDiscardedBytes = 0;
@@ -123,14 +137,44 @@ static uint32_t lastReportedPartialResets = 0;
 
 static uint32_t ledPulseUntilMs = 0;
 
-// 開機檢查 LoRa 是否有電且接線正確：0=檢查中、1=收到 +OK、2=逾時沒有回應。
-static uint8_t loraCheck = 0;
+// 開機檢查 LoRa 是否有電且接線正確。
+enum LoraCheck : uint8_t {
+  LORA_CHECK_RUNNING, // 檢查中
+  LORA_CHECK_OK,      // 收到 +OK
+  LORA_CHECK_NO_REPLY,// 逾時沒有回應
+  LORA_CHECK_SKIPPED, // 不是斷電重開：LoRa 沒跟著重開，不檢查
+};
+static LoraCheck loraCheck = LORA_CHECK_RUNNING;
 static uint32_t loraCheckOkMs = 0;
 static uint32_t lastLoraProbeMs = 0;
 static uint8_t loraOkMatched = 0; // 目前已依序比對到 "+OK" 的字元數
 
 static const char *loraCheckText() {
-  return loraCheck == 1 ? "OK" : loraCheck == 2 ? "NO_REPLY" : "running";
+  switch (loraCheck) {
+    case LORA_CHECK_OK: return "OK";
+    case LORA_CHECK_NO_REPLY: return "NO_REPLY";
+    case LORA_CHECK_SKIPPED: return "SKIPPED";
+    default: return "running";
+  }
+}
+
+// ----------------------------- 重開原因 -------------------------------------
+// 斷電再上電時 LoRa 也跟著重開，需要開機檢查並避開它的 AT 視窗；
+// 看門狗、RESET 鍵或燒錄後的重開，LoRa 早已在透傳模式，直接轉發。
+static bool coldBoot = true;
+static const char *bootReasonText = "UNKNOWN";
+
+static void readResetReason() {
+  switch (rp2040.getResetReason()) {
+    case RP2040::PWRON_RESET: bootReasonText = "POWER_ON"; coldBoot = true; break;
+    case RP2040::BROWNOUT_RESET: bootReasonText = "BROWNOUT"; coldBoot = true; break;
+    case RP2040::GLITCH_RESET: bootReasonText = "GLITCH"; coldBoot = true; break;
+    case RP2040::WDT_RESET: bootReasonText = "WATCHDOG"; coldBoot = false; break;
+    case RP2040::RUN_PIN_RESET: bootReasonText = "RESET_PIN"; coldBoot = false; break;
+    case RP2040::SOFT_RESET: bootReasonText = "SOFT"; coldBoot = false; break;
+    case RP2040::DEBUG_RESET: bootReasonText = "DEBUG"; coldBoot = false; break;
+    default: bootReasonText = "UNKNOWN"; coldBoot = true; break; // 不確定時照斷電處理
+  }
 }
 
 // Queue complete lines; pumpDebug sends only what fits in USB CDC's TX buffer.
@@ -174,10 +218,12 @@ static void pumpDebug() {
     debugHead = 0;
     debugCount = 0;
     debugOffset = 0;
-    debugf("RP monitor attached mode=TRANSPARENT LinuxRX=GP%u LinuxTX=GP%u LoRaRX=GP%u LoRaTX=GP%u baud=%lu lora_check=%s",
-           static_cast<unsigned>(LINUX_RX_PIN), static_cast<unsigned>(LINUX_TX_PIN),
+    debugf("RP monitor attached mode=TRANSPARENT RtkRX=GP%u LoRaRX=GP%u LoRaTX=GP%u rtk_baud=%lu lora_baud=%lu boot=%s lora_check=%s pace=%u/%ums",
+           static_cast<unsigned>(RTK_RX_PIN),
            static_cast<unsigned>(LORA_RX_PIN), static_cast<unsigned>(LORA_TX_PIN),
-           static_cast<unsigned long>(UART_BAUD), loraCheckText());
+           static_cast<unsigned long>(RTK_BAUD), static_cast<unsigned long>(LORA_BAUD),
+           bootReasonText, loraCheckText(),
+           static_cast<unsigned>(PACE_CHUNK_BYTES), static_cast<unsigned>(PACE_GAP_MS));
   }
   if (!debugCount) {
     return;
@@ -240,7 +286,7 @@ static void reportDiagnostics(uint32_t now) {
   }
   hex[used] = '\0';
   debugf("RP stat rxB=%lu ok=%lu bad=%lu noise=%lu part=%lu ov=%lu q=%u drop=%lu sent=%lu txB=%lu mode=TRANSPARENT raw=%s skipped=%lu lora_check=%s",
-         static_cast<unsigned long>(linuxBytes - lastReportedLinuxBytes),
+         static_cast<unsigned long>(rtkBytes - lastReportedRtkBytes),
          static_cast<unsigned long>(validFrames - lastReportedValidFrames),
          static_cast<unsigned long>(badCrcFrames - lastReportedBadCrcFrames),
          static_cast<unsigned long>(discardedInputBytes - lastReportedDiscardedBytes),
@@ -272,7 +318,7 @@ static void reportDiagnostics(uint32_t now) {
     debugf("RP lora rxB=%lu text=\"%s\"",
            static_cast<unsigned long>(radioRxBytes - lastReportedRadioBytes), text);
   }
-  lastReportedLinuxBytes = linuxBytes;
+  lastReportedRtkBytes = rtkBytes;
   lastReportedValidFrames = validFrames;
   lastReportedBadCrcFrames = badCrcFrames;
   lastReportedDiscardedBytes = discardedInputBytes;
@@ -370,6 +416,7 @@ static void parseAvailableRtcm() {
       logFrame(parseBuffer, frameLength, true);
       enqueueFrame(parseBuffer, frameLength);
       ++validFrames;
+      lastValidFrameMs = millis();
       parseLength -= frameLength;
       if (parseLength) {
         memmove(parseBuffer, parseBuffer + frameLength, parseLength);
@@ -384,16 +431,16 @@ static void parseAvailableRtcm() {
   }
 }
 
-// 從 Linux UART 讀取 RTCM 位元組並送入解析器。
-static void pollLinux() {
+// 從 RTK UART 讀取 RTCM 位元組並送入解析器。
+static void pollRtk() {
   // 每輪最多處理 512 bytes，讓 UART 輸出與 USB 日誌也能獲得處理時間。
-  for (uint16_t i = 0; i < 512 && LinuxPort.available() > 0; ++i) {
-    const int value = LinuxPort.read();
+  for (uint16_t i = 0; i < 512 && RtkPort.available() > 0; ++i) {
+    const int value = RtkPort.read();
     if (value < 0) {
       break;
     }
     const uint32_t now = millis();
-    ++linuxBytes;
+    ++rtkBytes;
     // 收集本週期前幾個原始位元組，供統計報告顯示。
     if (inputSampleLength < DEBUG_SAMPLE_BYTES) {
       inputSample[inputSampleLength++] = static_cast<uint8_t>(value);
@@ -427,11 +474,11 @@ static void pollRadio() {
     if (radioSampleLength < RADIO_SAMPLE_BYTES) {
       radioSample[radioSampleLength++] = static_cast<uint8_t>(value);
     }
-    if (loraCheck == 0) {
+    if (loraCheck == LORA_CHECK_RUNNING) {
       static const char kOk[] = "+OK";
       loraOkMatched = value == kOk[loraOkMatched] ? loraOkMatched + 1 : (value == '+' ? 1 : 0);
       if (loraOkMatched == 3) {
-        loraCheck = 1;
+        loraCheck = LORA_CHECK_OK;
         loraCheckOkMs = millis();
         debugf("RP lora check OK: +OK at %lu ms (LoRa powered, GP4->RXD and TXD->GP5 wired)",
                static_cast<unsigned long>(loraCheckOkMs));
@@ -441,14 +488,14 @@ static void pollRadio() {
 }
 
 // 開機檢查：上電後 LORA_PROBE_UNTIL_MS 內每 0.5 秒送 AT。LoRa 有電且兩條 UART 線
-// 都接對，才會在它的 AT 視窗內回 +OK。只有 RP2040 與 LoRa 一起上電時才有意義：
-// 只按 RP2040 的 RESET 時 LoRa 已過 AT 視窗，會顯示 NO_REPLY。
+// 都接對，才會在它的 AT 視窗內回 +OK。只有 RP2040 與 LoRa 一起上電時才有意義，
+// 所以只在斷電重開時檢查；其他重開在 setup() 設為 SKIPPED，不會把 AT 當資料發出去。
 static void probeLora(uint32_t now) {
-  if (loraCheck != 0) {
+  if (loraCheck != LORA_CHECK_RUNNING) {
     return;
   }
   if (now >= LORA_PROBE_UNTIL_MS) {
-    loraCheck = 2;
+    loraCheck = LORA_CHECK_NO_REPLY;
     debugf("RP lora check NO_REPLY: no +OK in %lu ms; check LoRa VDD=3.3V, GND, GP4->RXD, TXD->GP5",
            static_cast<unsigned long>(LORA_PROBE_UNTIL_MS));
     return;
@@ -462,13 +509,21 @@ static void probeLora(uint32_t now) {
 
 // RYLR 透傳韌體上電後約 10 秒是 AT 視窗；LoRa 與 RP2040 同時上電，
 // 這段期間 RTCM 只進佇列不寫給 LoRa（佇列滿時丟最舊的），USB 測試輸入不受限制。
+// 暫停結束時清掉佇列：裡面是過時的修正資料，補送只會讓最新資料延遲；
+// drop 也從開始轉送後才計算，正常運作時應維持 0。
+// 不是斷電重開時 setup() 直接把 bootHoldOver 設為 true，不暫停。
+static bool bootHoldOver = false;
+
 static bool loraBootWindowOver() {
-  static bool over = false;
-  if (!over && millis() >= LORA_BOOT_HOLD_MS) {
-    over = true;
-    debugf("RP lora boot hold over; forwarding RTCM");
+  if (!bootHoldOver && millis() >= LORA_BOOT_HOLD_MS) {
+    bootHoldOver = true;
+    debugf("RP lora boot hold over; discarded %u stale queued frames, forwarding RTCM",
+           static_cast<unsigned>(queueCount));
+    queueHead = 0;
+    queueCount = 0;
+    droppedFrames = 0;
   }
-  return over;
+  return bootHoldOver;
 }
 
 // 讀取 USB 監控視窗輸入的一行測試文字；CR 或 LF 結束一行，空行忽略。
@@ -516,12 +571,21 @@ static void sendNextChunk() {
   }
 
   for (uint8_t i = 0; i < TX_BYTES_PER_LOOP && activeOffset < activeFrame.length; ++i) {
+    // 線路閒置超過間隔就算新的一批；這批寫滿就先停，等 LoRa 把它發射出去。
+    if ((uint32_t)(millis() - lastLoraTxMs) >= PACE_GAP_MS) {
+      paceWrittenInChunk = 0;
+    }
+    if (paceWrittenInChunk >= PACE_CHUNK_BYTES) {
+      return;
+    }
     if (LoraPort.availableForWrite() <= 0 ||
         LoraPort.write(activeFrame.bytes[activeOffset]) != 1) {
       return;
     }
     ++activeOffset;
     ++uartTxBytes;
+    ++paceWrittenInChunk;
+    lastLoraTxMs = millis();
   }
   if (activeOffset == activeFrame.length) {
     activeFrameValid = false;
@@ -538,33 +602,53 @@ static void sendNextChunk() {
   }
 }
 
-// GP25 pulses when a complete frame is submitted to UART.
+// GP25 狀態燈，優先順序由上而下：
+//   快閃：開機檢查 LoRa 沒回應（NO_REPLY）
+//   慢閃：超過 RTK_SILENCE_MS 沒有 CRC 正確的 RTCM（RTK 沒接、沒送或鮑率不對）
+//   短亮：每個完整訊框寫入 LoRa UART（正常轉發）
 static void updateLed(uint32_t now) {
-  digitalWrite(LED_PIN, (int32_t)(ledPulseUntilMs - now) > 0 ? HIGH : LOW);
+  bool on;
+  if (loraCheck == LORA_CHECK_NO_REPLY) {
+    on = (now / LED_FAST_BLINK_MS) % 2;
+  } else if ((uint32_t)(now - lastValidFrameMs) > RTK_SILENCE_MS) {
+    on = (now / LED_SLOW_BLINK_MS) % 2;
+  } else {
+    on = (int32_t)(ledPulseUntilMs - now) > 0;
+  }
+  digitalWrite(LED_PIN, on ? HIGH : LOW);
 }
 
 void setup() {
+  readResetReason();
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, LOW);
   Serial.begin(115200); // USB CDC: never wait for a host.
-  LinuxPort.setRX(LINUX_RX_PIN);
-  LinuxPort.setTX(LINUX_TX_PIN);
-  LinuxPort.setFIFOSize(2048);
+  RtkPort.setRX(RTK_RX_PIN);
+  RtkPort.setTX(RTK_TX_PIN);
+  RtkPort.setFIFOSize(2048);
   LoraPort.setRX(LORA_RX_PIN);
   LoraPort.setTX(LORA_TX_PIN);
   LoraPort.setFIFOSize(256);
-  LinuxPort.begin(UART_BAUD, SERIAL_8N1);
-  LoraPort.begin(UART_BAUD, SERIAL_8N1);
+  RtkPort.begin(RTK_BAUD, SERIAL_8N1);
+  LoraPort.begin(LORA_BAUD, SERIAL_8N1);
+  if (!coldBoot) {
+    // LoRa 沒有跟著重開：不送 AT、不暫停，直接轉發。
+    loraCheck = LORA_CHECK_SKIPPED;
+    bootHoldOver = true;
+  }
   lastDebugReportMs = millis();
-  debugf("RP boot mode=TRANSPARENT LinuxRX=GP%u LinuxTX=GP%u LoRaRX=GP%u LoRaTX=GP%u baud=%lu",
-         static_cast<unsigned>(LINUX_RX_PIN), static_cast<unsigned>(LINUX_TX_PIN),
+  debugf("RP boot mode=TRANSPARENT RtkRX=GP%u LoRaRX=GP%u LoRaTX=GP%u rtk_baud=%lu lora_baud=%lu boot=%s%s",
+         static_cast<unsigned>(RTK_RX_PIN),
          static_cast<unsigned>(LORA_RX_PIN), static_cast<unsigned>(LORA_TX_PIN),
-         static_cast<unsigned long>(UART_BAUD));
+         static_cast<unsigned long>(RTK_BAUD), static_cast<unsigned long>(LORA_BAUD),
+         bootReasonText, coldBoot ? "" : " (skip LoRa check and boot hold)");
   // The radio must already be configured for transparent operation.
+  rp2040.wdt_begin(WATCHDOG_MS);
 }
 
 void loop() {
-  pollLinux();
+  rp2040.wdt_reset();
+  pollRtk();
   pollRadio();
   pollUsbConsole();
   const uint32_t now = millis();
@@ -573,6 +657,7 @@ void loop() {
     ++partialResets;
   }
   probeLora(now);
+  loraBootWindowOver(); // 12 秒一到就切換，不必等下一個訊框進來
   sendNextChunk();
   updateLed(now);
   reportDiagnostics(now);
