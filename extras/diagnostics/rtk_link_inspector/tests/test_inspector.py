@@ -155,6 +155,56 @@ class EngineScenario(unittest.TestCase):
             self.assertTrue((session.dir / 'frames.csv').exists())
             self.assertTrue((session.dir / 'epoch_delivery.csv').exists())
 
+    def test_direct_bridge_ignores_silent_lora(self):
+        # 2026-12-01 field test: base RTK bridged straight into RTK-DUAL, LoRa port open but silent.
+        eng = Engine(None)
+        clock = [0.0]
+        eng.now_fn = lambda: clock[0]
+        t0 = 1795000000 - (1795000000 % 150) + 10
+        for role in ('base_rtk', 'lora', 'rover'):
+            eng.on_status(role, 'open', 'SIM', t=t0 - 1)
+        eng.bridge_source = 'base_rtk'
+        eng.writer = lambda role, data: len(data)
+        s = sim.Simulator()
+        for sec in range(t0, t0 + 40):
+            for t, role, data in s.second(sec):
+                if role in ('base_rtk', 'rover'):
+                    clock[0] = t
+                    eng.on_bytes(role, t, data)
+            for k in range(5):
+                clock[0] = sec + 0.2 * (k + 1)
+                eng.tick(clock[0])
+        checks = {c['key']: c for c in eng.checks}
+        self.assertEqual(checks['lora']['level'], 'bad')        # still reported in the list
+        self.assertNotIn('LoRa', eng.verdict[1])                # but not blamed for the missing FIX
+
+
+class SlipsAndReplay(unittest.TestCase):
+    def test_weak_signal_slips_are_tagged(self):
+        from engine import ObsState, STRONG_CNR
+        ob = ObsState()
+        cells = lambda lock: [{'sat': ('GPS', 1), 'code': '1C', 'band': 'L1', 'cnr': 47.0, 'lock_ms': 8192.0},
+                              {'sat': ('GAL', 27), 'code': '1C', 'band': 'L1', 'cnr': 20.0, 'lock_ms': lock}]
+        ob.update(1.0, {'tow_ms': 1000, 'system': 'GPS', 'cells': cells(512.0)})
+        ob.update(2.0, {'tow_ms': 2000, 'system': 'GPS', 'cells': cells(0.0)})
+        self.assertEqual(len(ob.slips), 1)
+        self.assertLess(ob.slips[0][3], STRONG_CNR)
+        self.assertEqual(ob.cell_log[-1][5], 1)                  # one strong signal in that epoch
+
+    def test_replay_controls(self):
+        chunks = [(100.0, 'base_rtk', b'x'), (101.0, 'rover', b'y'), (150.0, 'lora', b'z'),
+                  (160.0, 'lora', b'z'), (200.0, 'base_rtk', b'x')]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'rover_status.csv').write_text(
+                'host_time,quality,bridge_source\n101.2,1,base_rtk\n102.2,1,base_rtk\n170.0,1,none\n',
+                encoding='utf-8-sig')
+            from session import replay_controls
+            ctl = replay_controls(chunks, [tmp])
+        self.assertIn((149.0, 'open', 'lora'), ctl)
+        self.assertIn((163.0, 'closed', 'lora'), ctl)
+        self.assertEqual([c for c in ctl if c[1] == 'bridge'], [(101.2, 'bridge', 'base_rtk'), (170.0, 'bridge', None)])
+        self.assertEqual(ctl, sorted(ctl, key=lambda c: c[0]))
+
 
 if __name__ == '__main__':
     unittest.main()

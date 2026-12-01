@@ -42,6 +42,11 @@ MATCH_TIMEOUT_S = 8.0
 EPOCH_CLOSE_S = 1.5
 COMPARE_DELAY_S = 6.0
 SAT_STALE_S = 4.0
+# Signals weaker than this (mostly low elevation) lose lock all the time and the RTK engine barely
+# uses them, so their slips are reported but do not count against the base.
+STRONG_CNR = 35.0
+# Below this the rover's best satellites are too weak for RTK to resolve ambiguities.
+RTK_CN0 = 40.0
 LEVEL_ORDER = {'bad': 0, 'warn': 1, 'info': 2, 'ok': 3, 'na': 4}
 RP_KV = re.compile(r'(\w+)=("[^"]*"|\S+)')
 
@@ -238,7 +243,7 @@ class ObsState:
         system = info['system']
         present = set()
         slips = []
-        n_ph_bad = n_half = 0
+        n_ph_bad = n_half = n_strong = 0
         for cell in info['cells']:
             key, code = cell['sat'], cell['code']
             present.add(key)
@@ -259,16 +264,18 @@ class ObsState:
                     n_ph_bad += 1
                 if cell.get('half_cycle'):
                     n_half += 1
+                if (cell.get('cnr') or 0) >= STRONG_CNR:
+                    n_strong += 1
             if slip:
                 slips.append((key, code))
-                self.slips.append((t, key, code))
+                self.slips.append((t, key, code, cell.get('cnr') or 0))
                 self.slip_count[key] += 1
             stored = dict(cell)
             stored['slip'] = slip
             entry['sigs'][code] = stored
         for key in [k for k in self.sats if k[0] == system and k not in present]:
             del self.sats[key]
-        self.cell_log.append((t, system, len(info['cells']), n_ph_bad, n_half))
+        self.cell_log.append((t, system, len(info['cells']), n_ph_bad, n_half, n_strong))
         self.last_t = t
         return slips
 
@@ -1228,6 +1235,7 @@ class Engine:
 
         # 10. Base signal quality -----------------------------------------------------------------
         qrole = self.quality_role(now)
+        cn_gap = None  # median base−rover C/N0 over common satellites, used again by the rover check
         if not qrole:
             add('base_cnr', 'na', '基站訊號品質 (CNR)', '沒有基站 MSM。')
         else:
@@ -1254,8 +1262,8 @@ class Engine:
                 level = 'bad'
             elif mean_l1 is not None and mean_l1 < 40:
                 level = 'warn'
-            dmed = _median(diffs)
-            detail = (f'{len(obs)} 顆衛星；L1 平均 {mean_l1:.1f} dB-Hz' if mean_l1 is not None else f'{len(obs)} 顆衛星；L1 -')
+            dmed = cn_gap = _median(diffs)
+            detail =(f'{len(obs)} 顆衛星；L1 平均 {mean_l1:.1f} dB-Hz' if mean_l1 is not None else f'{len(obs)} 顆衛星；L1 -')
             detail += f'，L5 平均 {mean_l5:.1f}' if mean_l5 is not None else '，L5 -'
             detail += f'；<35 dB-Hz 的訊號 {weak} 個；CNR=0（未計算）{zero} 個'
             if dmed is not None:
@@ -1269,20 +1277,31 @@ class Engine:
         # 11. Base carrier-phase continuity ---------------------------------------------------------
         if qrole:
             ob = self.obs[qrole]
-            slips = [s for s in ob.slips if now - s[0] < 60]
+            recent = [s for s in ob.slips if now - s[0] < 60]
+            strong_slips = [s for s in recent if s[3] >= STRONG_CNR]
+            weak_slips = Counter(rtcm3.sat_name(s[1]) for s in recent if s[3] < STRONG_CNR)
             cells = [c for c in ob.cell_log if now - c[0] < 60]
             ncell = sum(c[2] for c in cells)
+            nstrong = sum(c[5] for c in cells)
             ph_bad = sum(c[3] for c in cells)
             half = sum(c[4] for c in cells)
-            sats = Counter(rtcm3.sat_name(s[1]) for s in slips)
-            level = 'ok' if len(slips) <= 3 else ('warn' if len(slips) <= 15 else 'bad')
-            detail = (f'近 60 秒 cycle slip（lock time 變小）{len(slips)} 次'
-                      + (f'：{", ".join(f"{k}×{v}" for k, v in sats.most_common(8))}' if sats else '')
-                      + f'；載波相位無效 {_pct(ph_bad, ncell) or 0:.1f}%；半周未解 {_pct(half, ncell) or 0:.1f}%。')
+            sats = Counter(rtcm3.sat_name(s[1]) for s in strong_slips)
+            rate = _pct(len(strong_slips), nstrong) or 0.0
+            level = 'ok' if rate < 1 else ('warn' if rate < 5 else 'bad')
+            detail = (f'近 60 秒 ≥{STRONG_CNR:.0f} dB-Hz 的訊號 cycle slip（lock time 變小）{len(strong_slips)} 次，'
+                      f'佔這些觀測 {rate:.1f}%'
+                      + (f'：{", ".join(f"{k}×{v}" for k, v in sats.most_common(8))}' if sats else ''))
+            detail += f'；載波相位無效 {_pct(ph_bad, ncell) or 0:.1f}%；半周未解 {_pct(half, ncell) or 0:.1f}%'
+            if weak_slips:
+                detail += (f'；另有 {sum(weak_slips.values())} 次發生在 <{STRONG_CNR:.0f} dB-Hz 的弱訊號'
+                           f'（{", ".join(f"{k}×{v}" for k, v in weak_slips.most_common(5))}），'
+                           '多半是低仰角衛星，RTK 幾乎不用，不計入判斷')
+            detail += '。'
             if _pct(ph_bad, ncell) and _pct(ph_bad, ncell) > 20:
                 level = 'warn' if level == 'ok' else level
                 detail += '很多訊號沒有載波相位 → 這些訊號不能做 RTK。'
-            detail += '基站一直 slip，ROVER 的模糊度就一直要重解。'
+            if level != 'ok':
+                detail += '強訊號也一直 slip，ROVER 的模糊度就一直要重解：檢查基站天線旁的遮蔽、反射面與線材，或基站是否剛重開。'
             add('base_slip', level, f'基站載波相位連續性（{ROLE_LABEL[qrole]}）', detail)
         else:
             add('base_slip', 'na', '基站載波相位連續性', '沒有基站 MSM。')
@@ -1324,13 +1343,30 @@ class Engine:
         if rover_fresh:
             cn_l1 = [b.get('L1') for s in rover_fresh.values() for b in [s['bands']] if b.get('L1')]
             cn_l5 = [b.get('L5') for s in rover_fresh.values() for b in [s['bands']] if b.get('L5')]
-            strong = sum(1 for s in rover_fresh.values() if max([c or 0 for c in s['bands'].values()] or [0]) >= 35)
-            tracked = sum(1 for s in rover_fresh.values() if any(s['bands'].values()))
-            detail = f'GSV 有 C/N0 的衛星 {tracked} 顆（≥35 dB-Hz {strong} 顆）'
+            best = {k: max([c or 0 for c in s['bands'].values()] or [0]) for k, s in rover_fresh.items()}
+            strong = sum(1 for v in best.values() if v >= STRONG_CNR)
+            tracked = sum(1 for v in best.values() if v > 0)
+            high = _median([best[k] for k, s in rover_fresh.items() if (s.get('elev') or 0) >= 45 and best[k] > 0])
+            level = 'ok' if strong >= 15 else ('warn' if strong >= 8 else 'bad')
+            # Conclusions first: the verdict line only shows the first three '；' segments.
+            lead = []
+            if high is not None:
+                lead.append(f'仰角 ≥45° 的衛星 C/N0 中位數 {high:.0f} dB-Hz（RTK 要 ≥{RTK_CN0:.0f}）')
+                if high < STRONG_CNR:
+                    level = 'bad'
+                elif high < RTK_CN0:
+                    level = 'warn' if level == 'ok' else level
+            if cn_gap is not None and cn_gap >= 6:
+                lead.append(f'同一顆衛星 ROVER 比基站弱 {cn_gap:.0f} dB')
+                level = 'bad' if cn_gap >= 10 else ('warn' if level == 'ok' else level)
+                if cn_gap >= 10:
+                    lead.append('每顆都一起弱 → 問題在 ROVER 天線這一端，不是天空：天線不要放在筆電上或旁邊'
+                                '（USB 3.0／CPU 雜訊會把 C/N0 整體壓低，至少拉開 1–2 m），上方不能有屋簷、車頂、窗戶，'
+                                '再檢查天線線材與天線供電電壓（RTK-DUAL V_ANT 2.9–3.3 V）')
+            detail = '；'.join(lead + [f'GSV 有 C/N0 的衛星 {tracked} 顆（≥{STRONG_CNR:.0f} dB-Hz {strong} 顆）'])
             detail += f'；L1 平均 {statistics.mean(cn_l1):.1f}' if cn_l1 else '；L1 -'
             detail += f'，L5 平均 {statistics.mean(cn_l5):.1f}' if cn_l5 else '，L5 -'
             detail += f'；GSA 用於解算 {len(self.rover.used)} 顆'
-            level = 'ok' if strong >= 15 else ('warn' if strong >= 8 else 'bad')
             p = self.rover.plshd if self.rover.plshd_t and now - self.rover.plshd_t < 3 else None
             if p:
                 detail += (f'；PLSHD 有效旗標 {p.get("valid")}（1=雙天線、9=MEMS、0=無效），ANT1 {p.get("sats_ant1")} 顆 / '
@@ -1379,8 +1415,14 @@ class Engine:
         if q == 4:
             return 'ok', 'RTK FIXED'
         by_key = {c['key']: c for c in checks}
-        priority = ['rover_link', 'feed', 'base_out', 'rp', 'lora', 'epochs', 'age', 'base_pos', 'common',
-                    'base_cnr', 'base_slip', 'latency', 'rover_sky']
+        # Link problems first (no corrections at all), then signal strength at each end, because weak
+        # signals also cause the symptoms the later checks measure (few common sats, slips).
+        priority = ['rover_link', 'feed', 'base_out', 'rp', 'lora', 'epochs', 'age', 'rover_sky', 'base_cnr',
+                    'common', 'base_pos', 'base_slip', 'latency']
+        if self.bridge_source == 'base_rtk':
+            # Base RTK bridged straight into RTK-DUAL: RP2040 and LoRa are not in the path,
+            # so a silent or unplugged LoRa port cannot be what blocks FIX.
+            priority = [k for k in priority if k not in ('rp', 'lora')]
         for level in ('bad', 'warn'):
             for key in priority:
                 c = by_key.get(key)

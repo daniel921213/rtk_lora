@@ -156,5 +156,35 @@ def read_raw_session(folder: Path):
     return chunks
 
 
+def replay_controls(chunks, folders=()):
+    """(host_time, kind, arg) events to replay alongside the raw bytes, in time order.
+
+    kind 'open' / 'closed' (arg = role): a port counts as open from just before its first recorded byte
+    to shortly after its last one, so a port plugged in only for the last minute does not look
+    'open but silent' for the whole session.
+    kind 'bridge' (arg = None | 'lora' | 'base_rtk'): the RTCM bridge setting, read back from
+    rover_status.csv, which records it with every GGA.
+    """
+    first, last = {}, {}
+    for t, role, _ in chunks:
+        first.setdefault(role, t)
+        last[role] = t
+    controls = [(first[r] - 1, 'open', r) for r in first] + [(last[r] + 3, 'closed', r) for r in last]
+    for folder in folders:
+        status = Path(folder) / 'rover_status.csv'
+        if not status.exists():
+            continue
+        prev = object()
+        with open(status, encoding='utf-8-sig', newline='') as handle:
+            for row in csv.DictReader(handle):
+                src = row.get('bridge_source')
+                src = src if src in ('lora', 'base_rtk') else None
+                if src != prev:
+                    controls.append((float(row['host_time']), 'bridge', src))
+                    prev = src
+    controls.sort(key=lambda c: c[0])
+    return controls
+
+
 def default_log_root() -> Path:
     return Path(os.environ.get('RTK_INSPECTOR_LOGS', Path(__file__).resolve().parent / 'logs'))

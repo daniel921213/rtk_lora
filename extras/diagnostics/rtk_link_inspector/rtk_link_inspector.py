@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from session import SessionLog, default_log_root, read_raw_session  # noqa: E402
+from session import SessionLog, default_log_root, read_raw_session, replay_controls  # noqa: E402
 
 
 def analyse_offline(folders, log_root: Path) -> int:
@@ -26,19 +26,29 @@ def analyse_offline(folders, log_root: Path) -> int:
     session = SessionLog(log_root, {'mode': 'offline-replay', 'replay_of': [str(f) for f in folders]},
                          f'analysis_{folders[0].name}')
     engine = Engine(session)
+    # Count what the bridge would write into RTK-DUAL without writing anywhere, so the bridge
+    # checks see the same traffic as during the recording.
+    engine.writer = lambda role, data: len(data)
     clock = [chunks[0][0]]
     engine.now_fn = lambda: clock[0]
-    for role in {c[1] for c in chunks}:
-        engine.on_status(role, 'open', '重播', t=chunks[0][0] - 1)
-    next_tick = chunks[0][0]
-    for t, role, data in chunks:
+    events = [(t, 1, role, data) for t, role, data in chunks]
+    events += [(t, 0, kind, arg) for t, kind, arg in replay_controls(chunks, folders)]
+    events.sort(key=lambda e: (e[0], e[1]))
+    next_tick = events[0][0]
+    for t, is_data, a, b in events:
         while next_tick <= t:
             clock[0] = next_tick
             engine.tick(next_tick)
             next_tick += 0.2
         clock[0] = t
-        engine.on_bytes(role, t, data)
-    end = chunks[-1][0]
+        if is_data:
+            engine.on_bytes(a, t, b)
+        elif a == 'bridge':
+            engine.bridge_source = b
+            engine.event(t, 'info', f'RTCM 轉發設定（重播自 rover_status.csv）：{b or "不轉發"}')
+        else:
+            engine.on_status(b, a, '重播', t=t)
+    end = events[-1][0]
     for k in range(60):
         clock[0] = end + k * 0.2
         engine.tick(clock[0])

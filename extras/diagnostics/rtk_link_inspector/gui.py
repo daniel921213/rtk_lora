@@ -18,7 +18,7 @@ import nmea
 import rtcm3
 from datasheet_notes import NOTES
 from engine import LORA_PROFILE, ROLE_HELP, ROLE_LABEL, Engine
-from session import ROLES, SessionLog, default_log_root, read_raw_session
+from session import ROLES, SessionLog, default_log_root, read_raw_session, replay_controls
 
 FONT = ('Microsoft JhengHei UI', 10)
 FONT_B = ('Microsoft JhengHei UI', 10, 'bold')
@@ -109,12 +109,15 @@ class ReplayFeeder(threading.Thread):
         if not chunks:
             self.app.q.put(('status', 'rover', 'error', f'{self.folders} 沒有 raw_*.bin', None))
             return
-        roles = {c[1] for c in chunks}
-        self.app.virtual_now = chunks[0][0] - 1
-        for role in roles:
-            self.app.q.put(('status', role, 'open', '重播 ' + ' + '.join(f.name for f in self.folders), None, chunks[0][0] - 1))
-        wall0, t0 = time.time(), chunks[0][0]
-        for t, role, data in chunks:
+        label = '重播 ' + ' + '.join(f.name for f in self.folders)
+        # Ports open/close when they had data in the recording. The bridge stays under the
+        # combobox here, so only the open/close events are replayed.
+        events = [(t, 1, role, data) for t, role, data in chunks]
+        events += [(t, 0, kind, role) for t, kind, role in replay_controls(chunks) if kind in ('open', 'closed')]
+        events.sort(key=lambda e: (e[0], e[1]))
+        self.app.virtual_now = events[0][0]
+        wall0, t0 = time.time(), events[0][0]
+        for t, is_data, a, b in events:
             if self.app.stopping:
                 return
             delay = (t - t0) / self.speed - (time.time() - wall0)
@@ -124,8 +127,11 @@ class ReplayFeeder(threading.Thread):
                     self.app.virtual_now = t0 + (time.time() - wall0) * self.speed
                     time.sleep(0.05)
             self.app.virtual_now = t
-            self.app.q.put(('data', role, t, data))
-        end = chunks[-1][0]
+            if is_data:
+                self.app.q.put(('data', a, t, b))
+            else:
+                self.app.q.put(('status', b, a, label, None, t))
+        end = events[-1][0]
         for k in range(12):
             self.app.virtual_now = end + k
             time.sleep(0.2)
@@ -584,8 +590,9 @@ class App:
 
     def send_cmd(self, role, body):
         ok, text = self.engine.send_command(role, body)
-        self.cmd_log.insert('end', f'{time.strftime("%H:%M:%S")} {"送出" if ok else "失敗"} {ROLE_LABEL[role]}: {text}\n')
-        self.cmd_log.see('end')
+        if not ok:  # successful sends already appear via the engine's '送出' event
+            self.cmd_log.insert('end', f'{time.strftime("%H:%M:%S")} 失敗 {ROLE_LABEL[role]}: {text}\n')
+            self.cmd_log.see('end')
 
     def send_custom(self):
         body = self.cmd_entry.get().strip()
