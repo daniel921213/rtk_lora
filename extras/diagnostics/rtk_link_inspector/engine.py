@@ -37,7 +37,9 @@ ROLE_HELP = {
 }
 DATASHEET_BASE_TYPES = {1005, 1074, 1084, 1094, 1124}   # RTK-1612 datasheet 5.2.2 (MCBASE,1)
 LORA_PACKET_BYTES = 200        # RP2040 PACE_CHUNK_BYTES
-LORA_PROFILE = {'BAND': '920500000', 'PARAMETER': '7,9,1,12', 'CRFOP': '22'}   # rover rtcm.json
+# Team RTCM LoRa profile (given by the user on 2026-12-02); both modules must match.
+LORA_PROFILE = {'BAND': '922000000', 'PARAMETER': '5,9,1,12', 'CRFOP': '22', 'ADDRESS': '0',
+                'NETWORKID': '18', 'IPR': '115200', 'MODE': '0', 'VER': 'RYLR998_REYAX_V1.3.0T'}
 MATCH_TIMEOUT_S = 8.0
 EPOCH_CLOSE_S = 1.5
 COMPARE_DELAY_S = 6.0
@@ -1164,7 +1166,7 @@ class Engine:
                     level = 'warn'
             at = self.lora_at
             if at:
-                diffs = [f'{k}={at.get(k)}（rtcm.json 應為 {v}）' for k, v in LORA_PROFILE.items()
+                diffs = [f'{k}={at.get(k)}（應為 {v}）' for k, v in LORA_PROFILE.items()
                          if at.get(k) and at.get(k) != v]
                 parts.append('AT 讀到 ' + ' '.join(f'{k}={v}' for k, v in at.items()))
                 if diffs:

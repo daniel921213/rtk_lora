@@ -52,8 +52,8 @@ NOTES = [
     ('LoRa（RYLR998 透傳韌體）與 RP2040', 'info', [
         '上電或 reset 後 10 秒內才接受 AT 指令；之後所有 UART 資料都直接用 LoRa 發出去。',
         '透傳韌體：SF5–11；BW 7=125k、8=250k、9=500k；CR 1–4；preamble 預設 8。手冊註明 500 kHz 只能用 SF7–SF11。',
-        'ROVER 的 rtcm.json：920.5 MHz、PARAMETER=7,9,1,12、22 dBm。車上 GS LoRa：923 MHz、SF8、22 dBm，每秒一次 STATUS。',
-        'SF7/BW500/CR4/5/preamble 12 時，200 bytes 一包在空中約 80 ms；RP2040 每 200 B 停 95 ms，只剩約 15 ms 餘裕。',
+        'RTCM LoRa 兩端應為：922 MHz、PARAMETER=5,9,1,12、22 dBm、NETWORKID 18、ADDRESS 0、MODE 0、115200。車上 GS LoRa：923 MHz、SF8、22 dBm，每秒一次 STATUS。',
+        'SF5/BW500/CR4/5/preamble 12 時，200 bytes 一包在空中約 28 ms（SF7 約 80 ms）；RP2040 每 200 B 停 95 ms。',
         'ROVER 端 CP2102 的 DTR 接到 RYLR998 reset（DTR=True 是實體 LOW）。本程式開 LoRa 埠時 DTR=False，不會把模組壓在 reset。',
         'RP2040 USB 日誌只有在 USB DTR=True 時才輸出；在 RP2040 埠打字會被送上 LoRa，所以本程式永遠不寫那個埠。',
     ]),

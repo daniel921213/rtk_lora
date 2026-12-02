@@ -59,7 +59,7 @@ python rtk_link_inspector.py --replay <基站資料夾> <ROVER資料夾>
 - **原始資料**：每個埠的 NMEA、文字和 RTCM，一行一則。無法辨識的 bytes 會用 hex 顯示。
 - **RP2040 / LoRa**：
   - RP2040 每秒的 stat，例如 drop 不是 0，代表佇列滿了、LoRa 送不完。
-  - ROVER 這顆 RYLR998 讀到的 BAND/PARAMETER/CRFOP，會和 rtcm.json 的設定（920.5 MHz、7,9,1,12、22 dBm）比對。
+  - ROVER 這顆 RYLR998 讀到的設定，會和團隊的 RTCM LoRa 設定比對：BAND 922000000、PARAMETER 5,9,1,12、CRFOP 22、NETWORKID 18、ADDRESS 0、MODE 0、IPR 115200、VER RYLR998_REYAX_V1.3.0T。
 - **查詢指令**：只放 datasheet 裡的查詢指令（VER、FIXRATE?、GETBASEXYZ、ANTDIST? 等），checksum 自動計算。
 - **Datasheet 重點**：從三份 datasheet 整理出和 FIX 有關的規格。最重要的一點是 LS-125-A 的 LNA 增益 40 dB，超過 RTK-1612 規定的 16–35 dB 和 RTK-DUAL 規定的 15–27 dB。
 

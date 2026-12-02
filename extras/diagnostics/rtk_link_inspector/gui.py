@@ -478,7 +478,7 @@ class App:
         self.lora_status = ttk.Label(right, text='還沒查詢。按上方「現在重置並讀 LoRa 設定」，或連線時自動查詢。',
                                      wraplength=600, justify='left')
         self.lora_status.pack(anchor='w', padx=6, pady=4)
-        frame, self.lora_tree = self._tree(right, ['項目', '讀到', 'rtcm.json 應為', '結果'], [110, 200, 160, 80], 10)
+        frame, self.lora_tree = self._tree(right, ['項目', '讀到', '應為', '結果'], [110, 200, 160, 80], 10)
         frame.pack(fill='x', padx=4, pady=4)
         ttk.Label(right, text='基站那顆 RYLR998 的設定無法從這裡讀（它接在 RP2040 上）；如果 ROVER 這顆設定正確卻 10 秒收不到東西，'
                               '就是基站那顆設定不同、沒在發、或距離/干擾。', wraplength=600, justify='left',

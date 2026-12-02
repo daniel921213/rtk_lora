@@ -7,7 +7,9 @@ import time
 import serial
 from serial.tools import list_ports
 
-LORA_QUERIES = ('AT+BAND?', 'AT+PARAMETER?', 'AT+CRFOP?', 'AT+IPR?', 'AT+CPIN?', 'AT+VER?', 'AT+UID?')
+LORA_QUERIES = ('AT+BAND?', 'AT+PARAMETER?', 'AT+CRFOP?', 'AT+NETWORKID?', 'AT+ADDRESS?', 'AT+MODE?',
+                'AT+IPR?', 'AT+CPIN?', 'AT+VER?', 'AT+UID?')
+REPLY_KEY = {'NETWORK': 'NETWORKID'}   # the RYLR manual shows +NETWORK= for AT+NETWORKID?
 
 
 def list_serial_ports():
@@ -148,11 +150,12 @@ class PortWorker(threading.Thread):
             reply = self._collect(0.5, b'\n').decode('ascii', 'replace')
             for line in reply.splitlines():
                 line = line.strip()
-                if line.startswith('+') and '=' in line:
+                if line.startswith('+ERR'):
+                    results[cmd[3:-1]] = line          # file the error under the query that failed
+                elif line.startswith('+') and '=' in line:
                     key, value = line[1:].split('=', 1)
-                    results[key.strip()] = value.strip()
-                elif line.startswith('+ERR'):
-                    results[cmd[3:-1]] = line
+                    key = key.strip()
+                    results[REPLY_KEY.get(key, key)] = value.strip()
         left = max(0.0, released + 11.0 - time.monotonic())
         self.q.put(('status', self.role, 'lora_at',
                     f'AT 讀取完成；模組剛重開，約 {left:.0f} 秒後才開始透傳收資料', results))
